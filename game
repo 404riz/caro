@@ -1,0 +1,361 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { initializeApp } from "firebase/app";
+import {
+  doc,
+  getDoc,
+  getFirestore,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from "firebase/firestore";
+
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+
+const SIZE = 15;
+const DIRECTIONS = [
+  [0, 1],
+  [1, 0],
+  [1, 1],
+  [1, -1],
+];
+
+function makeEmptyBoard() {
+  return Array.from({ length: SIZE }, () => Array(SIZE).fill(""));
+}
+
+function inBounds(r, c) {
+  return r >= 0 && r < SIZE && c >= 0 && c < SIZE;
+}
+
+function checkWinner(nextBoard, row, col, player) {
+  for (const [dr, dc] of DIRECTIONS) {
+    const cells = [[row, col]];
+
+    let r = row + dr;
+    let c = col + dc;
+    while (inBounds(r, c) && nextBoard[r][c] === player) {
+      cells.push([r, c]);
+      r += dr;
+      c += dc;
+    }
+
+    r = row - dr;
+    c = col - dc;
+    while (inBounds(r, c) && nextBoard[r][c] === player) {
+      cells.unshift([r, c]);
+      r -= dr;
+      c -= dc;
+    }
+
+    if (cells.length >= 5) return cells;
+  }
+  return null;
+}
+
+function getDeviceId() {
+  const key = "caro_device_id";
+  const existing = localStorage.getItem(key);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  localStorage.setItem(key, id);
+  return id;
+}
+
+function roomRef(roomId) {
+  return doc(db, "caroRooms", roomId.trim().toUpperCase());
+}
+
+async function createRoom(roomId, deviceId) {
+  const ref = roomRef(roomId);
+  await setDoc(ref, {
+    roomId: roomId.trim().toUpperCase(),
+    board: makeEmptyBoard(),
+    currentPlayer: "X",
+    winner: "",
+    winningCells: [],
+    players: {
+      X: deviceId,
+      O: null,
+    },
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+async function joinRoom(roomId, deviceId) {
+  const ref = roomRef(roomId);
+  await runTransaction(db, async (transaction) => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists()) {
+      throw new Error("ROOM_NOT_FOUND");
+    }
+
+    const data = snap.data();
+    const players = data.players || { X: null, O: null };
+
+    if (players.X === deviceId || players.O === deviceId) return;
+    if (players.X && players.O) throw new Error("ROOM_FULL");
+
+    const nextPlayers = { ...players };
+    if (!nextPlayers.X) nextPlayers.X = deviceId;
+    else nextPlayers.O = deviceId;
+
+    transaction.update(ref, {
+      players: nextPlayers,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+async function resetRoom(roomId, deviceId) {
+  const ref = roomRef(roomId);
+  await runTransaction(db, async (transaction) => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists()) throw new Error("ROOM_NOT_FOUND");
+    const data = snap.data();
+    const players = data.players || {};
+    if (players.X !== deviceId && players.O !== deviceId) {
+      throw new Error("NOT_IN_ROOM");
+    }
+
+    transaction.update(ref, {
+      board: makeEmptyBoard(),
+      currentPlayer: "X",
+      winner: "",
+      winningCells: [],
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+async function makeMove(roomId, row, col, deviceId) {
+  const ref = roomRef(roomId);
+
+  await runTransaction(db, async (transaction) => {
+    const snap = await transaction.get(ref);
+    if (!snap.exists()) throw new Error("ROOM_NOT_FOUND");
+
+    const data = snap.data();
+    const board = data.board || makeEmptyBoard();
+    const players = data.players || { X: null, O: null };
+    const currentPlayer = data.currentPlayer || "X";
+    const winner = data.winner || "";
+
+    const mySymbol = players.X === deviceId ? "X" : players.O === deviceId ? "O" : null;
+    if (!mySymbol) throw new Error("NOT_IN_ROOM");
+    if (winner) throw new Error("GAME_OVER");
+    if (mySymbol !== currentPlayer) throw new Error("NOT_YOUR_TURN");
+    if (board[row][col]) throw new Error("CELL_TAKEN");
+
+    const nextBoard = board.map((r) => [...r]);
+    nextBoard[row][col] = mySymbol;
+
+    const result = checkWinner(nextBoard, row, col, mySymbol);
+
+    transaction.update(ref, {
+      board: nextBoard,
+      currentPlayer: result ? currentPlayer : currentPlayer === "X" ? "O" : "X",
+      winner: result ? mySymbol : "",
+      winningCells: result || [],
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export default function CaroOnlineFirebaseApp() {
+  const [roomIdInput, setRoomIdInput] = useState("");
+  const [activeRoomId, setActiveRoomId] = useState("");
+  const [room, setRoom] = useState(null);
+  const [status, setStatus] = useState("Nhập mã phòng để tạo hoặc tham gia.");
+  const deviceId = useMemo(() => getDeviceId(), []);
+
+  useEffect(() => {
+    if (!activeRoomId) return;
+
+    const unsub = onSnapshot(roomRef(activeRoomId), (snap) => {
+      if (!snap.exists()) {
+        setRoom(null);
+        setStatus("Phòng không tồn tại hoặc đã bị xoá.");
+        return;
+      }
+      setRoom(snap.data());
+    });
+
+    return () => unsub();
+  }, [activeRoomId]);
+
+  const mySymbol = room
+    ? room.players?.X === deviceId
+      ? "X"
+      : room.players?.O === deviceId
+      ? "O"
+      : ""
+    : "";
+
+  const winningSet = useMemo(() => {
+    const cells = room?.winningCells || [];
+    return new Set(cells.map(([r, c]) => `${r}-${c}`));
+  }, [room]);
+
+  async function handleCreateRoom() {
+    const id = roomIdInput.trim().toUpperCase();
+    if (!id) return setStatus("Hãy nhập mã phòng.");
+
+    try {
+      const ref = roomRef(id);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        setStatus("Mã phòng đã tồn tại. Hãy dùng mã khác hoặc bấm Tham gia.");
+        return;
+      }
+      await createRoom(id, deviceId);
+      setActiveRoomId(id);
+      setStatus(`Đã tạo phòng ${id}. Gửi mã này cho người chơi còn lại.`);
+    } catch (error) {
+      setStatus("Không tạo được phòng.");
+      console.error(error);
+    }
+  }
+
+  async function handleJoinRoom() {
+    const id = roomIdInput.trim().toUpperCase();
+    if (!id) return setStatus("Hãy nhập mã phòng.");
+
+    try {
+      await joinRoom(id, deviceId);
+      setActiveRoomId(id);
+      setStatus(`Đã tham gia phòng ${id}.`);
+    } catch (error) {
+      if (error.message === "ROOM_NOT_FOUND") setStatus("Không tìm thấy phòng.");
+      else if (error.message === "ROOM_FULL") setStatus("Phòng đã đủ 2 người chơi.");
+      else setStatus("Không tham gia được phòng.");
+      console.error(error);
+    }
+  }
+
+  async function handleCellClick(r, c) {
+    if (!activeRoomId) return;
+    try {
+      await makeMove(activeRoomId, r, c, deviceId);
+    } catch (error) {
+      const messages = {
+        NOT_IN_ROOM: "Bạn chưa ở trong phòng này.",
+        NOT_YOUR_TURN: "Chưa đến lượt của bạn.",
+        CELL_TAKEN: "Ô này đã được đánh.",
+        GAME_OVER: "Ván này đã kết thúc.",
+      };
+      setStatus(messages[error.message] || "Không đánh được nước đi.");
+      console.error(error);
+    }
+  }
+
+  async function handleReset() {
+    if (!activeRoomId) return;
+    try {
+      await resetRoom(activeRoomId, deviceId);
+      setStatus("Đã reset ván chơi.");
+    } catch (error) {
+      setStatus("Không reset được ván chơi.");
+      console.error(error);
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-100 p-4 md:p-8">
+      <div className="mx-auto max-w-6xl space-y-6">
+        <div className="rounded-3xl bg-white p-5 shadow-sm">
+          <h1 className="text-3xl font-bold tracking-tight text-slate-900">Cờ caro online</h1>
+          <p className="mt-2 text-slate-600">
+            2 người chơi trên 2 thiết bị khác nhau bằng mã phòng.
+          </p>
+
+          <div className="mt-4 grid gap-3 md:grid-cols-[1fr_auto_auto]">
+            <input
+              value={roomIdInput}
+              onChange={(e) => setRoomIdInput(e.target.value.toUpperCase())}
+              placeholder="Ví dụ: ABC123"
+              className="rounded-2xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-900"
+            />
+            <button
+              onClick={handleCreateRoom}
+              className="rounded-2xl bg-slate-900 px-4 py-3 text-sm font-medium text-white hover:opacity-90"
+            >
+              Tạo phòng
+            </button>
+            <button
+              onClick={handleJoinRoom}
+              className="rounded-2xl bg-slate-700 px-4 py-3 text-sm font-medium text-white hover:opacity-90"
+            >
+              Tham gia
+            </button>
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <InfoCard label="Phòng" value={activeRoomId || "—"} />
+            <InfoCard label="Bạn là" value={mySymbol || "Khán giả"} />
+            <InfoCard
+              label="Lượt hiện tại"
+              value={room?.winner ? `Thắng: ${room.winner}` : room?.currentPlayer || "—"}
+            />
+            <button
+              onClick={handleReset}
+              className="rounded-2xl border border-slate-300 bg-white px-4 py-3 text-sm font-medium text-slate-800 hover:bg-slate-50"
+            >
+              Chơi lại
+            </button>
+          </div>
+
+          <p className="mt-4 rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-700">{status}</p>
+        </div>
+
+        <div className="overflow-auto rounded-3xl bg-white p-4 shadow-sm">
+          <div
+            className="grid w-max gap-0"
+            style={{ gridTemplateColumns: `repeat(${SIZE}, minmax(0, 40px))` }}
+          >
+            {(room?.board || makeEmptyBoard()).map((row, r) =>
+              row.map((cell, c) => {
+                const isWinning = winningSet.has(`${r}-${c}`);
+                return (
+                  <button
+                    key={`${r}-${c}`}
+                    onClick={() => handleCellClick(r, c)}
+                    className={`flex h-10 w-10 items-center justify-center border text-lg font-bold transition ${
+                      isWinning
+                        ? "border-emerald-400 bg-emerald-200"
+                        : "border-slate-300 bg-white hover:bg-slate-50"
+                    } ${cell === "X" ? "text-rose-600" : "text-sky-600"}`}
+                    aria-label={`Ô ${r + 1}-${c + 1}`}
+                  >
+                    {cell}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function InfoCard({ label, value }) {
+  return (
+    <div className="rounded-2xl bg-slate-50 px-4 py-3">
+      <div className="text-xs uppercase tracking-wide text-slate-500">{label}</div>
+      <div className="mt-1 text-base font-semibold text-slate-900">{value}</div>
+    </div>
+  );
+}
